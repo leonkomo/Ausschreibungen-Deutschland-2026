@@ -1,0 +1,308 @@
+import argparse
+import csv
+import json
+import re
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import date
+from pathlib import Path
+
+import requests
+
+API_URL = "https://api.ted.europa.eu/v3/notices/search"
+CODELIST_URL = "https://raw.githubusercontent.com/OP-TED/eForms-SDK/develop/codelists/{}.gc"
+CACHE_DIR = Path.home() / ".cache" / "ted_tenders"
+PAGE_LIMIT = 250
+
+BASE_FIELDS = [
+    "publication-number", "notice-type", "form-type", "notice-title", "buyer-name",
+    "buyer-country", "publication-date", "deadline-receipt-tender-date-lot",
+    "classification-cpv",
+]
+
+LEVELS = ("proc", "lot", "part")  # Angaben liegen auf Verfahrens-, Los- oder Part-Ebene
+
+
+def per_level(prefix):
+    return [f"{prefix}-{level}" for level in LEVELS]
+
+
+# Werden einzeln geprüft: lehnt die API ein Feld ab, bleibt die Spalte leer
+OPTIONAL_FIELDS = [
+    "procedure-identifier", "procedure-type", "contract-nature", "place-of-performance",
+    "buyer-city", "buyer-post-code", "buyer-country-sub",
+    *per_level("place-of-performance-subdiv"),
+    *per_level("place-of-performance-city"),
+    *per_level("place-of-performance-post-code"),
+    *per_level("place-performance-street"),
+    *per_level("main-classification"),
+    "estimated-value-lot", "estimated-value-cur-lot",
+    "estimated-value-proc", "estimated-value-cur-proc",
+]
+
+CPV_LEVELS = [("cpv_abteilung", 2), ("cpv_gruppe", 3), ("cpv_klasse", 4), ("cpv_kategorie", 5)]
+
+CSV_COLUMNS = [
+    "publication-number", "procedure-identifier", "kind", "notice-type", "procedure-type",
+    "publication-date", "deadline", "notice-title",
+    # Bereich
+    "contract-nature", *(name for name, _ in CPV_LEVELS),
+    "cpv_hauptcode", "cpv_hauptbezeichnung", "cpv_alle_codes", "cpv_alle_bezeichnungen",
+    # Ausführungsort
+    "ort_bundesland", "ort_regierungsbezirk", "ort_kreis", "ort_nuts_codes",
+    "ort_stadt", "ort_plz", "ort_strasse",
+    # Auftraggeber
+    "buyer-name", "buyer_bundesland", "buyer_kreis", "buyer_nuts", "buyer_stadt", "buyer_plz",
+    "estimated-value-proc", "estimated-value-lot", "url",
+]
+
+KIND_QUERIES = {
+    "tenders": "form-type=competition",
+    "awards": "form-type=result",
+    "both": "(form-type=competition OR form-type=result)",
+}
+
+
+def as_list(value):
+    """Beliebig verschachtelte API-Werte -> flache Liste ohne Duplikate."""
+    out = []
+
+    def walk(v):
+        if v is None:
+            return
+        if isinstance(v, dict):  # mehrsprachig: Deutsch, sonst Englisch, sonst erste Sprache
+            for lang in ("deu", "eng"):
+                if lang in v:
+                    return walk(v[lang])
+            return walk(next(iter(v.values()), None))
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                walk(item)
+            return
+        s = str(v).strip()
+        if s:
+            out.append(s)
+
+    walk(value)
+    return list(dict.fromkeys(out))
+
+
+def join(values):
+    return "; ".join(dict.fromkeys(v for v in values if v))[:32000]  # Excel-Zellenlimit
+
+
+def collect(notice, fields):
+    return list(dict.fromkeys(v for f in fields for v in as_list(notice.get(f))))
+
+
+def load_codelist(name):
+    """Lädt eine Codeliste (cpv/nuts) und cached sie als {code: deutsche Bezeichnung}."""
+    cache = CACHE_DIR / f"{name}_de.json"
+    if cache.exists():
+        return json.loads(cache.read_text(encoding="utf-8"))
+
+    print(f"Lade Codeliste '{name}' (einmalig) ...", file=sys.stderr)
+    r = requests.get(CODELIST_URL.format(name), timeout=300)
+    r.raise_for_status()
+    labels = {}
+    for row in ET.fromstring(r.content).iter():
+        if not row.tag.endswith("Row"):
+            continue
+        cols = {v.get("ColumnRef"): "".join(v.itertext()).strip() for v in row}
+        if cols.get("code"):
+            labels[cols["code"]] = cols.get("deu_label") or cols.get("Name", "")
+    if not labels:
+        raise RuntimeError(f"Codeliste '{name}' ist leer, Format geändert?")
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
+    return labels
+
+
+def nuts_names(codes, length, nuts):
+    """NUTS-Ebene: 3 Zeichen = Bundesland, 4 = Regierungsbezirk o. Ä., 5 = Kreis."""
+    return join(nuts.get(c[:length], c[:length]) for c in codes if len(c) >= length)
+
+
+def german_nuts(values):
+    return [v for v in values if re.fullmatch(r"DE[0-9A-G][0-9A-Z]{0,2}", v)]
+
+
+def to_row(notice, cpv, nuts):
+    get = lambda f: join(as_list(notice.get(f)))
+    pub_no = get("publication-number")
+
+    main = collect(notice, per_level("main-classification"))
+    all_codes = list(dict.fromkeys(main + as_list(notice.get("classification-cpv"))))
+    main_code = all_codes[0] if all_codes else ""
+
+    place = german_nuts(collect(
+        notice, per_level("place-of-performance-subdiv") + ["place-of-performance"]))
+    buyer = german_nuts(as_list(notice.get("buyer-country-sub")))
+
+    row = {
+        "publication-number": pub_no,
+        "procedure-identifier": get("procedure-identifier"),
+        "kind": "Zuschlag" if get("form-type") == "result" else "Ausschreibung",
+        "notice-type": get("notice-type"),
+        "procedure-type": get("procedure-type"),
+        "publication-date": get("publication-date")[:10],
+        "deadline": get("deadline-receipt-tender-date-lot"),
+        "notice-title": get("notice-title"),
+        "contract-nature": get("contract-nature"),
+        "cpv_hauptcode": main_code,
+        "cpv_hauptbezeichnung": cpv.get(main_code, ""),
+        "cpv_alle_codes": join(all_codes),
+        "cpv_alle_bezeichnungen": join(cpv.get(c, c) for c in all_codes),
+        "ort_bundesland": nuts_names(place, 3, nuts),
+        "ort_regierungsbezirk": nuts_names(place, 4, nuts),
+        "ort_kreis": nuts_names(place, 5, nuts),
+        "ort_nuts_codes": join(place),
+        "ort_stadt": join(collect(notice, per_level("place-of-performance-city"))),
+        "ort_plz": join(collect(notice, per_level("place-of-performance-post-code"))),
+        "ort_strasse": join(collect(notice, per_level("place-performance-street"))),
+        "buyer-name": get("buyer-name"),
+        "buyer_bundesland": nuts_names(buyer, 3, nuts),
+        "buyer_kreis": nuts_names(buyer, 5, nuts),
+        "buyer_nuts": join(buyer),
+        "buyer_stadt": get("buyer-city"),
+        "buyer_plz": get("buyer-post-code"),
+        "url": f"https://ted.europa.eu/de/notice/-/detail/{pub_no}",
+    }
+    for level in ("proc", "lot"):
+        values = notice.get(f"estimated-value-{level}")
+        values = values if isinstance(values, list) else [values]
+        curs = as_list(notice.get(f"estimated-value-cur-{level}"))
+        cur = curs[0] if len(curs) == 1 else "/".join(curs)
+        # hier bewusst ohne Deduplizierung: zwei Lose können denselben Wert haben
+        row[f"estimated-value-{level}"] = "; ".join(
+            f"{v} {cur}".strip() for v in values if v is not None)
+
+    for name, digits in CPV_LEVELS:
+        code = main_code[:digits].ljust(8, "0") if main_code else ""
+        # bei groben Codes bleiben die tieferen Ebenen leer
+        deep_enough = main_code and (digits == 2 or main_code[digits - 1] != "0")
+        row[name] = cpv.get(code, "") if deep_enough else ""
+    return row
+
+
+def post_with_retry(session, payload, retries=6):
+    for attempt in range(retries):
+        try:
+            r = session.post(API_URL, json=payload, timeout=90)
+            if 400 <= r.status_code < 500 and r.status_code != 429:
+                sys.exit(f"API-Fehler {r.status_code}: {r.text[:1000]}")
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            if attempt == retries - 1:
+                raise
+            wait = 2 ** attempt
+            print(f"  Fehler ({e}), neuer Versuch in {wait}s ...", file=sys.stderr)
+            time.sleep(wait)
+
+
+def probe_fields(session, query):
+    def ok(fields):
+        payload = {"query": query, "fields": fields, "limit": 1, "page": 1,
+                   "scope": "ALL", "paginationMode": "PAGE_NUMBER"}
+        for attempt in range(6):
+            r = session.post(API_URL, json=payload, timeout=90)
+            if r.status_code != 429 and r.status_code < 500:
+                return r.status_code == 200
+            time.sleep(2 ** attempt)
+        r.raise_for_status()
+
+    if ok(BASE_FIELDS + OPTIONAL_FIELDS):
+        return BASE_FIELDS + OPTIONAL_FIELDS
+
+    print("Einige Felder wurden abgelehnt, prüfe einzeln ...", file=sys.stderr)
+    good = []
+    for f in OPTIONAL_FIELDS:
+        if ok(BASE_FIELDS + [f]):
+            good.append(f)
+        else:
+            print(f"  Feld '{f}' nicht verfügbar, Spalte bleibt leer", file=sys.stderr)
+        time.sleep(0.3)
+    return BASE_FIELDS + good
+
+
+def fetch_notices(query, max_results=None):
+    session = requests.Session()
+    fields = probe_fields(session, query)
+    token, fetched = None, 0
+    while True:
+        payload = {"query": query, "fields": fields, "limit": PAGE_LIMIT,
+                   "scope": "ALL", "paginationMode": "ITERATION"}
+        if token:
+            payload["iterationNextToken"] = token
+        data = post_with_retry(session, payload)
+        notices = data.get("notices", [])
+        if fetched == 0:
+            print(f"Treffer laut TED: {data.get('totalNoticeCount', '?')}", file=sys.stderr)
+        if not notices:
+            return
+        for n in notices:
+            yield n
+            fetched += 1
+            if max_results and fetched >= max_results:
+                return
+        token = data.get("iterationNextToken")
+        if not token:
+            return
+        print(f"  {fetched} Notices geladen ...", file=sys.stderr)
+        time.sleep(0.5)
+
+
+def newness(row):
+    """Sortierschlüssel: Publikationsnummer hat die Form 123456-2026."""
+    number, _, year = row["publication-number"].partition("-")
+    return (row["publication-date"], int(year or 0), int(number or 0))
+
+
+def default_output():
+    for folder in (Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"):
+        if folder.is_dir():
+            return folder / "ted_ausschreibungen_2026.csv"
+    return Path.home() / "ted_ausschreibungen_2026.csv"
+
+
+def main():
+    p = argparse.ArgumentParser(description="Deutsche TED-Ausschreibungen als CSV")
+    p.add_argument("--from", dest="date_from", type=date.fromisoformat, default=date(2026, 1, 1))
+    p.add_argument("--to", dest="date_to", type=date.fromisoformat, default=date(2026, 12, 31))
+    p.add_argument("--kind", choices=KIND_QUERIES, default="tenders")
+    p.add_argument("--country", default="DEU", help="Land des Auftraggebers, ISO-3")
+    p.add_argument("--max", type=int, help="Maximale Anzahl Notices (zum Testen)")
+    p.add_argument("--keep-all", action="store_true",
+                   help="Änderungsbekanntmachungen nicht zusammenführen")
+    p.add_argument("-o", "--output", type=Path, default=default_output())
+    args = p.parse_args()
+
+    query = " AND ".join([
+        KIND_QUERIES[args.kind],
+        f"publication-date>={args.date_from:%Y%m%d}",
+        f"publication-date<={args.date_to:%Y%m%d}",
+        f"buyer-country={args.country.upper()}",
+    ])
+    print(f"Query: {query}", file=sys.stderr)
+
+    cpv, nuts = load_codelist("cpv"), load_codelist("nuts")
+
+    rows = {}
+    for notice in fetch_notices(query, args.max):
+        row = to_row(notice, cpv, nuts)
+        proc = row["procedure-identifier"]
+        key = row["publication-number"] if args.keep_all or not proc else (proc, row["kind"])
+        if key not in rows or newness(row) > newness(rows[key]):
+            rows[key] = row  # pro Verfahren zählt die neueste Fassung
+
+    with open(args.output, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, delimiter=";")
+        writer.writeheader()
+        writer.writerows(sorted(rows.values(), key=newness, reverse=True))
+    print(f"Fertig: {len(rows)} Zeilen -> {args.output}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
