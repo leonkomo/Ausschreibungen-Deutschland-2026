@@ -1,0 +1,10 @@
+spalten <- c("buyer_bundesland")   # Spaltennamen: buyer_bundesland , buyer_kreis , buyer stadt
+
+werte <- unlist(lapply(ted_ausschreibungen_2026[spalten], as.character))
+werte <- trimws(unlist(strsplit(werte, "[,;]")))
+werte <- werte[!is.na(werte) & werte != ""]
+
+ergebnis <- as.data.frame(table(wert = werte), responseName = "anzahl")
+ergebnis <- ergebnis[order(-ergebnis$anzahl), ]
+
+print(ergebnis, row.names = FALSE)
