@@ -8,7 +8,7 @@ ergebnis$label <- paste0(
      ergebnis$anzahl, " (",
      percent(ergebnis$anteil, accuracy = 0.1, decimal.mark = ",", suffix = " %"),
      ")"
-+ )
+)
 
 p <- ggplot(ergebnis, aes(x = anzahl, y = reorder(wert, anzahl))) +
     geom_col(fill = "#2F4B7C", width = 0.65) +
