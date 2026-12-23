@@ -1,0 +1,70 @@
+# Ausschreibungen pro Monat zählen und darstellen
+# In RStudio öffnen und auf "Source" klicken (Strg+Shift+S)
+
+if (!requireNamespace("ggplot2", quietly = TRUE)) {
+  install.packages("ggplot2", repos = "https://cloud.r-project.org")
+}
+library(ggplot2)
+
+# Desktop suchen (auch OneDrive), sonst Arbeitsverzeichnis
+home <- Sys.getenv("USERPROFILE", unset = path.expand("~"))
+ordner <- c(file.path(home, "Desktop"), file.path(home, "OneDrive", "Desktop"), getwd())
+ordner <- ordner[dir.exists(ordner)][1]
+
+datei <- file.path(ordner, "ted_ausschreibungen_2026.csv")
+# Datei nicht gefunden: Auswahlfenster öffnen
+if (!file.exists(datei)) datei <- file.choose()
+
+# read.csv2: Trennzeichen Semikolon; "publication-date" wird zu publication.date
+daten <- read.csv2(datei, fileEncoding = "UTF-8-BOM", stringsAsFactors = FALSE)
+
+datum <- as.Date(substr(daten$publication.date, 1, 10), format = "%Y-%m-%d")
+if (any(is.na(datum))) {
+  message(sum(is.na(datum)), " Zeilen ohne gültiges Datum werden ignoriert")
+  datum <- datum[!is.na(datum)]
+}
+stopifnot("Keine gültigen Daten gefunden" = length(datum) > 0)
+
+# ---- Monatliche Zusammenfassung ----------------------------------------
+
+monatsanfang <- as.Date(format(datum, "%Y-%m-01"))
+alle_monate <- seq(min(monatsanfang), max(monatsanfang), by = "month")
+# Monatsende = Tag vor dem nächsten Monatsersten
+monatsende <- seq(min(monatsanfang), by = "month",
+                  length.out = length(alle_monate) + 1)[-1] - 1
+monatsnamen <- c("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+                 "August", "September", "Oktober", "November", "Dezember")
+
+monate <- data.frame(
+  monat = paste(monatsnamen[as.integer(format(alle_monate, "%m"))],
+                format(alle_monate, "%Y")),
+  anzahl = as.vector(table(factor(as.character(monatsanfang),
+                                  levels = as.character(alle_monate)))),
+  # Toleranz für Wochenenden und Feiertage am Monatsrand
+  vollstaendig = alle_monate + 4 >= min(datum) & monatsende - 4 <= max(datum)
+)
+
+print(monate, row.names = FALSE)
+write.csv2(monate, file.path(ordner, "ted_pro_monat.csv"), row.names = FALSE,
+           fileEncoding = "UTF-8")
+
+diagramm_monat <- ggplot(monate, aes(x = factor(monat, levels = monat),
+                                     y = anzahl, fill = vollstaendig)) +
+  geom_col() +
+  geom_text(aes(label = anzahl), vjust = -0.4, size = 3.5) +
+  scale_fill_manual(values = c("TRUE" = "#2c6e9b", "FALSE" = "#a9c4d6"),
+                    labels = c("TRUE" = "vollständig", "FALSE" = "unvollständig"),
+                    name = "Monat") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
+  labs(title = "Öffentliche Ausschreibung in Deutschland 2026", x = NULL, y = "Anzahl") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid.major.x = element_blank(),
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        plot.title.position = "plot",  # über der gesamten Grafik zentrieren
+        legend.position = "bottom")
+
+ggsave(file.path(ordner, "ted_pro_monat.png"), diagramm_monat,
+       width = 12, height = 6, dpi = 150, bg = "white")
+print(diagramm_monat)
+message("Gespeichert in: ", ordner)
