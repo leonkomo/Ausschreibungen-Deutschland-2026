@@ -1,0 +1,37 @@
+##### CSV Datei #####
+
+df <- read.csv("daten.csv")   # bei Semikolon-CSV: read.csv2()
+
+# nur den Datumsteil behalten (eine Uhrzeit wird ignoriert)
+tag <- as.Date(ted_ausschreibungen_2026$publication.date, tryFormats = c("%Y-%m-%d", "%d.%m.%Y"))
+
+pro_tag <- as.data.frame(table(datum = tag, useNA = "ifany"),
+                         responseName = "anzahl")
+
+write.csv(pro_tag, "eintraege_pro_tag.csv", row.names = FALSE)
+# für deutsches Excel: write.csv2(pro_tag, "eintraege_pro_tag.csv", row.names = FALSE)
+
+print(pro_tag, row.names = FALSE)
+
+#### Plot #####
+
+library(data.table)
+
+d <- as.data.frame(fread("eintraege_pro_tag.csv"))
+str(d)   # sollte die Spalten datum und anzahl mit Werten zeigen
+
+d$datum <- as.Date(d$datum)
+d <- d[!is.na(d$datum) & !is.na(d$anzahl), ]
+d <- d[order(d$datum), ]
+stopifnot(nrow(d) > 0)   # bricht ab, falls keine Daten da sind
+
+x <- seq_len(nrow(d))
+
+plot(x, d$anzahl, pch = 16, cex = 0.5,
+     xaxt = "n", xlab = "", ylab = "Anzahl",
+     ylim = c(0, max(d$anzahl)))
+
+monat <- as.integer(format(d$datum, "%m"))
+pos <- match(c(1, 4, 7, 10), monat)
+axis(1, at = pos, labels = c("Januar", "April", "Juli", "Oktober"),
+     tcl = -0.8)
