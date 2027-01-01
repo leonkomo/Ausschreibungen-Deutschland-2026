@@ -1,0 +1,37 @@
+library(ggplot2)
+library(ggrepel)   # einmalig: install.packages("ggrepel")
+
+bip <- as.data.frame(BIP_Bundeslaender)
+
+# Namen von unsichtbaren Leerzeichen befreien
+bip$land <- trimws(as.character(bip$Bundesland), whitespace = "[\\h\\v]")
+
+# Anteil (ist bereits in Prozent) von Text in Zahlen umwandeln
+bip$bip_pct <- gsub("[^0-9,.]", "", as.character(bip$Anteil))
+bip$bip_pct <- as.numeric(gsub(",", ".", bip$bip_pct))
+
+erg <- data.frame(
+  land = trimws(as.character(ergebnis$wert), whitespace = "[\\h\\v]"),
+  anzahl = ergebnis$anzahl
+)
+
+df$diff <- df$aus_pct - df$bip_pct
+df$label <- trimws(formatC(df$diff, format = "f", digits = 1,
+                           decimal.mark = ",", flag = "+"))
+
+p <- ggplot(df, aes(diff, reorder(land, diff))) +
+  geom_col(fill = "lightgrey", colour = "black", linewidth = 0.3,
+           width = 0.65) +
+  geom_vline(xintercept = 0, linewidth = 0.4) +
+  geom_text(aes(label = label, hjust = ifelse(diff >= 0, -0.2, 1.2)),
+            size = 3, colour = "grey20") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  labs(title = "Ausschreibungen im Vergleich zum BIP-Anteil",
+       x = "Differenz der Anteile (Prozentpunkte)", y = "Bundesland") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title.position = "plot",
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank())
+
+print(p)
